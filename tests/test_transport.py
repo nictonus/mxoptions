@@ -756,5 +756,37 @@ class KeysWhere(unittest.TestCase):
             self.assertNotIn(name, used)
 
 
+class DeviceGone(unittest.TestCase):
+    """A device that goes away (Bluetooth dropped) must give its node back, else the kernel's 64 hidraw nodes
+    run out after enough drops and devices that come back get none: the app no longer sees them."""
+
+    def test_the_node_of_a_device_that_went_away_is_closed(self):
+        port = FakePort({0xFF: FakeDevice("Synthetic mouse", kind=device.KIND_MOUSE)}, receiver=False)
+        port.close = mock.Mock()
+        gone = threading.Event()
+        transport = open_fake(port, receiver=False, on_closed=lambda _t: gone.set())
+        with self.assertLogs("mxoptions.hidpp", logging.INFO):
+            port.wake()  # read() gives b"": the device is gone
+            self.assertTrue(gone.wait(2.0))
+        self.assertTrue(transport.closed)
+        transport.close()  # what the engine does on ("closed", transport)
+        port.close.assert_called_once()
+        transport.close()
+        self.assertEqual(port.close.call_count, 2)  # each close reaches the port; the port's own close is safe twice
+
+    @unittest.skipIf(hid_linux is None, "Linux only")
+    def test_a_port_closed_twice_leaves_other_files_alone(self):
+        port = hid_linux.Port(os.devnull)
+        port.close()
+        others = [os.open(os.devnull, os.O_RDONLY) for _ in range(3)]  # may take the numbers just freed
+        try:
+            port.close()
+            for fd in others:
+                os.fstat(fd)  # raises if the second close took it
+        finally:
+            for fd in others:
+                os.close(fd)
+
+
 if __name__ == "__main__":
     unittest.main()

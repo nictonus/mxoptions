@@ -95,10 +95,11 @@ class Transport:
         return RECEIVER_SLOTS if self.is_receiver else (DIRECT_INDEX,)
 
     def close(self):
-        if self._closed:
-            return
-        self._closed = True
-        self._port.wake()
+        # Already closed by the reader when the device went away: the port is still open and closes here,
+        # else each drop keeps a hidraw node and the kernel runs out of them (64), so devices go unseen.
+        if not self._closed:
+            self._closed = True
+            self._port.wake()
         if threading.current_thread() is not self._thread:
             self._thread.join(timeout=1.0)
         self._port.close()

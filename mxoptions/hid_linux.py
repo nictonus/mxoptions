@@ -369,6 +369,7 @@ class Port:
         self._fd = os.open(path, (os.O_RDWR if write else os.O_RDONLY) | os.O_NONBLOCK)
         self._wake_r, self._wake_w = os.pipe()
         self._closed = False
+        self._released = False  # close() has closed the files
         self._path = path
         self._layout = _UNSET  # keys_layout(), once looked up
         self._ioctls = 0       # HIDIOCGINPUT asked on this node so far (see IOCTLS_PER_PORT)
@@ -441,6 +442,9 @@ class Port:
 
     def close(self):
         self._closed = True
+        if self._released:
+            return  # a second close must not close numbers the system has since given to other files
+        self._released = True
         for fd in (self._fd, self._wake_r, self._wake_w):
             try:
                 os.close(fd)
