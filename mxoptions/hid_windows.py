@@ -211,16 +211,17 @@ class Port:
         return b"" if self._closed else self._reports.get()
 
     def write(self, packet):
-        if self._closed:
-            raise OSError("the device is closed")
         with self._write_lock:
+            if self._closed or not self._handles:  # closed meanwhile: its handle may be gone
+                raise OSError("the device is closed")
+            handle = self._handles[0]
             event = kernel32.CreateEventW(None, True, False, None)
             try:
                 overlap, sent = _OVERLAP(), w.DWORD()
                 overlap.hEvent = event
-                if not kernel32.WriteFile(self._handles[0], bytes(packet), len(packet), ctypes.byref(sent), ctypes.byref(overlap)):
+                if not kernel32.WriteFile(handle, bytes(packet), len(packet), ctypes.byref(sent), ctypes.byref(overlap)):
                     error = ctypes.get_last_error()
-                    if error != _IO_PENDING or not kernel32.GetOverlappedResult(self._handles[0], ctypes.byref(overlap), ctypes.byref(sent), True):
+                    if error != _IO_PENDING or not kernel32.GetOverlappedResult(handle, ctypes.byref(overlap), ctypes.byref(sent), True):
                         error = ctypes.get_last_error()
                         raise OSError(error, ctypes.FormatError(error).strip())
             finally:
@@ -235,7 +236,8 @@ class Port:
 
     def close(self):
         if not self._closed:
-            self.wake()
-        handles, self._handles = self._handles, []
+            self.wake()  # cancels a write under way, so the wait below is short
+        with self._write_lock:  # a write still under way ends before its handle closes
+            handles, self._handles = self._handles, []
         for handle in handles:
             kernel32.CloseHandle(handle)
