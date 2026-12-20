@@ -8,12 +8,14 @@ A keyboard on Bluetooth can also be asked, through the node already open, whethe
 right now (Port.keys_held), for the keyboard following the mouse to another computer. Nothing else of what
 it answers is kept: the answer is one yes or no."""
 
+import errno
 import fcntl
 import glob
 import logging
 import os
 import select
 import sys
+import threading
 
 log = logging.getLogger(__name__)
 
@@ -369,7 +371,9 @@ class Port:
         self._fd = os.open(path, (os.O_RDWR if write else os.O_RDONLY) | os.O_NONBLOCK)
         self._wake_r, self._wake_w = os.pipe()
         self._closed = False
-        self._released = False  # close() has closed the files
+        self._released = False  # close() was called: no write or ioctl starts on the files after it
+        self._users = 0         # keys_held() calls on the node now: the files close when the last one ends
+        self._lock = threading.Lock()  # write(), close() and the start and end of keys_held() take turns
         self._path = path
         self._layout = _UNSET  # keys_layout(), once looked up
         self._ioctls = 0       # HIDIOCGINPUT asked on this node so far (see IOCTLS_PER_PORT)
@@ -396,26 +400,36 @@ class Port:
                 log.info("%s: asked which keys are down %d times already: not asked again until it is opened anew",
                          short_name(self._path), self._ioctls)
             return None
-        for rid, total, mask in reports:
-            if stop() or self._closed:
+        with self._lock:
+            if self._released:
                 return None
-            buf = bytearray(total + 1)  # one byte more than the report: a longer answer shows
-            buf[0] = rid
-            self._ioctls += 1  # counted before: a read that fails was still asked of the keyboard
-            try:
+            self._users += 1  # the node stays open until this ends, so its number is never another file's meanwhile
+        try:
+            for rid, total, mask in reports:
+                if stop() or self._closed:
+                    return None
+                buf = bytearray(total + 1)  # one byte more than the report: a longer answer shows
+                buf[0] = rid
+                self._ioctls += 1  # counted before: a read that fails was still asked of the keyboard
                 try:
-                    got = fcntl.ioctl(self._fd, HIDIOCGINPUT(len(buf)), buf, True)
-                except OSError:
-                    return None
-                if got != total or (rid and buf[0] != rid):
-                    return None
-                with memoryview(buf) as view:
-                    down = int.from_bytes(view[1:total] if rid else view[:total], "little") & mask
-                if down:
-                    return True
-            finally:
-                buf[:] = bytes(len(buf))
-        return False
+                    try:
+                        got = fcntl.ioctl(self._fd, HIDIOCGINPUT(len(buf)), buf, True)
+                    except OSError:
+                        return None
+                    if got != total or (rid and buf[0] != rid):
+                        return None
+                    with memoryview(buf) as view:
+                        down = int.from_bytes(view[1:total] if rid else view[:total], "little") & mask
+                    if down:
+                        return True
+                finally:
+                    buf[:] = bytes(len(buf))
+            return False
+        finally:
+            with self._lock:
+                self._users -= 1
+                if self._released and not self._users:
+                    self._close_files()
 
     def read(self):
         while not self._closed:
@@ -430,7 +444,10 @@ class Port:
         return b""
 
     def write(self, packet):
-        os.write(self._fd, packet)
+        with self._lock:  # never after close(): the number may be another file's by then
+            if self._released:
+                raise OSError(errno.EBADF, "port closed")
+            os.write(self._fd, packet)
 
     def wake(self):
         """Make a waiting read() return (called before close(), from another thread)."""
@@ -442,9 +459,14 @@ class Port:
 
     def close(self):
         self._closed = True
-        if self._released:
-            return  # a second close must not close numbers the system has since given to other files
-        self._released = True
+        with self._lock:
+            if self._released:
+                return  # a second close must not close numbers the system has since given to other files
+            self._released = True
+            if not self._users:
+                self._close_files()  # else the last keys_held() still asking closes them
+
+    def _close_files(self):
         for fd in (self._fd, self._wake_r, self._wake_w):
             try:
                 os.close(fd)

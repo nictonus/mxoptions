@@ -7,6 +7,7 @@ import io
 import logging
 import os
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -786,6 +787,21 @@ class DeviceGone(unittest.TestCase):
         finally:
             for fd in others:
                 os.close(fd)
+
+    @unittest.skipIf(hid_linux is None, "Linux only")
+    def test_a_request_late_for_a_closed_port_writes_nowhere(self):
+        """A request that got its turn just before the device went away must not write into a file that took the
+        closed node's number meanwhile."""
+        port = hid_linux.Port(os.devnull)
+        port.close()
+        fd, name = tempfile.mkstemp()  # takes the lowest free number: the node's own
+        try:
+            with self.assertRaises(OSError):
+                port.write(bytes(20))
+            self.assertEqual(os.fstat(fd).st_size, 0)  # nothing arrived
+        finally:
+            os.close(fd)
+            os.unlink(name)
 
 
 if __name__ == "__main__":
